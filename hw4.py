@@ -43,6 +43,19 @@ _REPORT_TITLES = (
     ("earnings_call", r"\b(?:fiscal|full) year\s+((?:19|20)\d{2})\b.*?\b(?:earnings|conference)"),
     ("research_report", r"\bFY\s*((?:19|20)\d{2})\s+results review\b"),
 )
+_NAME_WORD = r"[A-Z][\w.&-]*(?:['’][A-Za-z][\w.&-]*)*"
+_COMPANY_NAME = rf"{_NAME_WORD}(?:\s+(?:&\s+)?{_NAME_WORD})*"
+_COMPARE_PAIR = rf"({_COMPANY_NAME})\s+(?:or|vs\.?|versus|and)\s+({_COMPANY_NAME})"
+_COMPARISONS = (
+    re.compile(rf":\s*{_COMPARE_PAIR}\s*[?.!]?$"),
+    re.compile(rf"\b(?:[Bb]etween|[Dd]id|[Dd]oes|[Ii]s|[Ww]as)\s+{_COMPARE_PAIR}(?=\s|[,?])"),
+    re.compile(rf"\b{_COMPARE_PAIR}(?=['’]s\b)"),
+)
+_COMPANY_PATTERNS = (
+    re.compile(rf"(?P<name>{_COMPANY_NAME})['’](?:s\b|(?=\s))"),
+    re.compile(rf"\b(?:give|assigns? to|set for|forecast for|estimate for|project for)\s+(?P<name>{_COMPANY_NAME})"),
+    re.compile(rf"\b(?:did|does|for|of|at|by|is|are)\s+(?P<name>{_COMPANY_NAME})"),
+)
 
 
 def _terms(text: str) -> list[str]:
@@ -237,8 +250,22 @@ def parse_query(question: str) -> dict:
 
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
-    ### YOUR CODE HERE
-    return {}
+    year = re.search(r"(?<!\w)(?:FY\s*)?((?:19|20)\d{2})(?!\w)", question, re.IGNORECASE)
+    if re.search(r"\b(?:earnings|conference)\s+call\b", question, re.IGNORECASE):
+        doc_type = "earnings_call"
+    elif re.search(r"\b(?:results review|(?:investment )?rating|target price|forecast for)\b",
+                   question, re.IGNORECASE):
+        doc_type = "research_report"
+    else:
+        doc_type = "annual_report"
+
+    comparison = next((match for pattern in _COMPARISONS if (match := pattern.search(question))), None)
+    if comparison:
+        companies = [name.strip(" .,") for name in comparison.groups()]
+    else:
+        match = next((match for pattern in _COMPANY_PATTERNS if (match := pattern.search(question))), None)
+        companies = [match["name"].strip(" .,")] if match else []
+    return {"companies": companies, "fiscal_year": int(year[1]) if year else None, "doc_type": doc_type}
 
 
 def build_index(chunks: list[Document]) -> Any:
