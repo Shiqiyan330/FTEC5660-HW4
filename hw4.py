@@ -35,6 +35,41 @@ load_dotenv()
 
 from bs4 import BeautifulSoup, Tag
 
+_REPORT_TITLES = (
+    ("annual_report", r"\bannual report\b.*?\b((?:19|20)\d{2})\b"),
+    ("earnings_call", r"\b(?:fiscal|full) year\s+((?:19|20)\d{2})\b.*?\b(?:earnings|conference)"),
+    ("research_report", r"\bFY\s*((?:19|20)\d{2})\s+results review\b"),
+)
+
+
+def _split_blocks(blocks: list[str], heading: str) -> list[str]:
+    """Pack complete lines where possible and repeat the heading on continuation chunks."""
+    heading = heading[: MAX_CHUNK_CHARS // 3].strip()
+    limit = MAX_CHUNK_CHARS - len(heading) - bool(heading)
+    chunks = []
+    pending = []
+    size = 0
+    for block in blocks:
+        while len(block) > limit:
+            split = block.rfind(" ", 0, limit + 1)
+            if split < limit // 2:
+                split = limit
+            if pending:
+                chunks.append("\n".join(filter(None, [heading, *pending])))
+                pending, size = [], 0
+            chunks.append("\n".join(filter(None, [heading, block[:split]])))
+            block = block[split:].lstrip()
+        if not block:
+            continue
+        if pending and size + 1 + len(block) > limit:
+            chunks.append("\n".join(filter(None, [heading, *pending])))
+            pending, size = [], 0
+        size += len(block) + bool(pending)
+        pending.append(block)
+    if pending or (heading and not chunks):
+        chunks.append("\n".join(filter(None, [heading, *pending])))
+    return chunks
+
 
 def _table_grid(rows: list[Tag]) -> dict[tuple[int, int], Tag]:
     """Map each logical row and column to its original HTML cell."""
@@ -121,8 +156,64 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     Every chunk needs the metadata "source" (= file_name), "company", "fiscal_year" (an int) and
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
-    ### YOUR CODE HERE
-    return []
+    soup = BeautifulSoup(html, "html.parser")
+    for node in soup.select("nav, script, style"):
+        node.decompose()
+    body = soup.body or soup
+    title = body.find("h1")
+    if title is None:
+        return []
+    company = re.sub(r"\s+\([^()]+\)$", "", title.get_text(" ", strip=True))
+    report = next(
+        ((node, kind, int(match[1])) for node in body.find_all(["h1", "h2", "h3", "p"], limit=12)
+         for kind, pattern in _REPORT_TITLES
+         if (match := re.search(pattern, node.get_text(" ", strip=True), re.IGNORECASE))),
+        None,
+    )
+    if report is None:
+        return []
+    report_heading, doc_type, fiscal_year = report
+    metadata = {"source": file_name, "company": company, "doc_type": doc_type, "fiscal_year": fiscal_year}
+    chunks = []
+    section = ""
+    blocks: list[str] = []
+
+    def add_blocks(lines: list[str], heading: str, caption: str = "") -> None:
+        if lines or heading:
+            for text in _split_blocks(lines, heading):
+                chunks.append(Document(page_content=text, metadata={**metadata, "section": section, "caption": caption}))
+
+    block_tags = ["h1", "h2", "h3", "p", "li", "table"]
+    for node in body.find_all([*block_tags, "div"]):
+        if node.find_parent(["table", "li", "p"]):
+            continue
+        if node.name == "div" and node.find([*block_tags, "div"]):
+            continue
+        if node.name == "table":
+            if blocks:
+                add_blocks(blocks, section)
+            blocks = []
+            caption_node = node.find("caption", recursive=False)
+            caption = caption_node.get_text(" ", strip=True) if caption_node else ""
+            lines = table_to_text(str(node)).splitlines()
+            if lines and lines[0] == caption:
+                lines = lines[1:]
+            add_blocks(lines, caption or section, caption)
+        elif node.name in {"h1", "h2", "h3"}:
+            text = node.get_text(" ", strip=True)
+            if node is title or node is report_heading:
+                blocks.append(text)
+            else:
+                if blocks:
+                    add_blocks(blocks, section)
+                section, blocks = text, []
+        else:
+            text = node.get_text(" ", strip=True)
+            if text:
+                blocks.append(text)
+    if blocks:
+        add_blocks(blocks, section)
+    return chunks
 
 
 def parse_query(question: str) -> dict:
