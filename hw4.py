@@ -33,6 +33,25 @@ load_dotenv()
 # Your code: add imports, constants and helper functions here.
 # =============================================================================
 
+from bs4 import BeautifulSoup, Tag
+
+
+def _table_grid(rows: list[Tag]) -> dict[tuple[int, int], Tag]:
+    """Map each logical row and column to its original HTML cell."""
+    grid: dict[tuple[int, int], Tag] = {}
+    for row_index, row in enumerate(rows):
+        column = 0
+        for cell in row.find_all(["th", "td"], recursive=False):
+            while (row_index, column) in grid:
+                column += 1
+            height = max(1, int(cell.get("rowspan", 1)))
+            width = max(1, int(cell.get("colspan", 1)))
+            for r in range(row_index, row_index + height):
+                for c in range(column, column + width):
+                    grid[r, c] = cell
+            column += width
+    return grid
+
 
 def table_to_text(table_html: str) -> str:
     """Task 1.1: turn one HTML <table> into text that keeps every value with its row and its column.
@@ -42,8 +61,58 @@ def table_to_text(table_html: str) -> str:
     every cell unchanged, and include the caption (it holds the unit) in the output. Do not call the
     LLM here.
     """
-    ### YOUR CODE HERE
-    return ""
+    table = BeautifulSoup(table_html, "html.parser").find("table")
+    if table is None:
+        return ""
+    caption = table.find("caption", recursive=False)
+    lines = [caption.get_text(" ", strip=True)] if caption else []
+    rows = [row for row in table.find_all("tr") if row.find_parent("table") is table]
+    grid = _table_grid(rows)
+    if not grid:
+        return "\n".join(lines)
+
+    header_rows = {i for i, row in enumerate(rows) if row.parent.name == "thead"}
+    if not header_rows:
+        for i, row in enumerate(rows):
+            cells = row.find_all(["th", "td"], recursive=False)
+            if len(cells) < 2 or any(cell.name != "th" for cell in cells):
+                break
+            header_rows.add(i)
+    if not header_rows:
+        header_rows.add(0)
+
+    column_count = max(column for _, column in grid) + 1
+    headers = {}
+    for column in range(1, column_count):
+        labels = []
+        for i in sorted(header_rows):
+            cell = grid.get((i, column))
+            label = cell.get_text(" ", strip=True) if cell else ""
+            if label and (not labels or label != labels[-1]):
+                labels.append(label)
+        headers[column] = " ".join(labels)
+
+    for i in range(len(rows)):
+        if i in header_rows or (i, 0) not in grid:
+            continue
+        label_cell = grid[i, 0]
+        label = label_cell.get_text(" ", strip=True)
+        line = label
+        for column, header in headers.items():
+            cell = grid.get((i, column))
+            if cell is None or cell is label_cell:
+                continue
+            value = cell.get_text(" ", strip=True)
+            if not value:
+                continue
+            field = f"{header}: {value}" if header else value
+            if line != label and len(line) + len(field) + 3 > MAX_LINE_CHARS:
+                lines.append(line)
+                line = label
+            line = f"{line} | {field}" if line else field
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
