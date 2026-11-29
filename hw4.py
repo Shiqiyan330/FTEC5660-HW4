@@ -71,8 +71,10 @@ def _metric_terms(text: str) -> set[str]:
             if term not in _QUERY_FILLER and not term.isdigit()}
 
 
-def _candidate_pool(index: dict, company: str, doc_type: str, year: int | None) -> list[int]:
+def _candidate_pool(index: dict, company: str, doc_type: str | None, year: int | None) -> list[int]:
     pool = index["by_company"].get(company, [])
+    if doc_type is None:
+        return pool
     matching_type = [i for i in pool if index["chunks"][i].metadata["doc_type"] == doc_type]
     if doc_type == "annual_report" and year is not None:
         matching_year = [i for i in matching_type
@@ -88,6 +90,20 @@ def _supports_annual_metric(index: dict, pool: list[int], terms: set[str]) -> bo
     return coverage >= math.ceil(len(terms) * 0.7)
 
 
+def _should_abstain(index: dict, question: str, companies: list[str], doc_type: str,
+                    year: int | None, terms: set[str], pools: list[list[int]]) -> bool:
+    if any(company not in index["by_company"] for company in companies):
+        return True
+    if doc_type != "annual_report" or year is None:
+        return False
+    chunks = index["chunks"]
+    if any(not any(chunks[i].metadata["doc_type"] == doc_type
+                   and chunks[i].metadata["fiscal_year"] in {year, year + 1} for i in pool) for pool in pools):
+        return True
+    return bool(_numeric_question(question) and terms
+                and any(not _supports_annual_metric(index, pool, terms) for pool in pools))
+
+
 def _terms(text: str) -> list[str]:
     return re.findall(r"[a-z]+|\d+", text.casefold())
 
@@ -99,6 +115,57 @@ def _bm25_scores(index: dict, terms: set[str]) -> list[float]:
                     for term in terms if (freq := counts.get(term)))
         scores.append(score)
     return scores
+
+
+def _query_terms(question: str, companies: list[str]) -> set[str]:
+    terms = _metric_terms(question)
+    for company in companies:
+        terms.difference_update(_metric_terms(company))
+    return terms
+
+
+def _numeric_question(question: str) -> bool:
+    return bool(re.search(r"\b(?:how much|how many|more|higher|in usd|in percent)\b", question, re.I))
+
+
+def _rank_scores(index: dict, question: str, terms: set[str], doc_type: str, year: int | None,
+                 scores: list[float], *, line_weight: int = 8, year_weight: int = 2,
+                 table_weight: int = 2) -> list[float]:
+    numeric = _numeric_question(question)
+    ranked_scores = []
+    for i, chunk in enumerate(index["chunks"]):
+        coverage = max((len(terms & line) for line in index["evidence_terms"][i]), default=0) if line_weight else 0
+        current_report = doc_type == "annual_report" and year == chunk.metadata["fiscal_year"]
+        exact_table = bool(table_weight and numeric and chunk.metadata.get("caption") and re.search(r"\d", chunk.page_content))
+        ranked_scores.append(scores[i] + line_weight * coverage + year_weight * current_report + table_weight * exact_table)
+    return ranked_scores
+
+
+def _select_chunks(chunks: list[Document], pools: list[list[int]], scores: list[float]) -> list[Document]:
+    ranked_groups = [sorted(pool, key=scores.__getitem__, reverse=True) for pool in pools if pool]
+    if not ranked_groups:
+        ranked_groups = [sorted(range(len(chunks)), key=scores.__getitem__, reverse=True)]
+    ranked = []
+    for offset in range(MAX_RETRIEVED):
+        available = [group[offset] for group in ranked_groups if len(group) > offset]
+        ranked.extend(sorted(available, key=scores.__getitem__, reverse=True))
+        if len(ranked) >= MAX_RETRIEVED:
+            break
+    return [chunks[i] for i in ranked[:MAX_RETRIEVED]]
+
+
+def _report_metadata(file_name: str, body: Tag) -> tuple[Tag, Tag, dict] | None:
+    title = body.find("h1")
+    if title is None:
+        return None
+    company = re.sub(r"\s+\([^()]+\)$", "", title.get_text(" ", strip=True))
+    for node in body.find_all(["h1", "h2", "h3", "p"], limit=12):
+        for doc_type, pattern in _REPORT_TITLES:
+            match = re.search(pattern, node.get_text(" ", strip=True), re.IGNORECASE)
+            if match:
+                metadata = {"source": file_name, "company": company, "doc_type": doc_type, "fiscal_year": int(match[1])}
+                return title, node, metadata
+    return None
 
 
 def _split_blocks(blocks: list[str], heading: str) -> list[str]:
@@ -219,20 +286,10 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     for node in soup.select("nav, script, style"):
         node.decompose()
     body = soup.body or soup
-    title = body.find("h1")
-    if title is None:
-        return []
-    company = re.sub(r"\s+\([^()]+\)$", "", title.get_text(" ", strip=True))
-    report = next(
-        ((node, kind, int(match[1])) for node in body.find_all(["h1", "h2", "h3", "p"], limit=12)
-         for kind, pattern in _REPORT_TITLES
-         if (match := re.search(pattern, node.get_text(" ", strip=True), re.IGNORECASE))),
-        None,
-    )
+    report = _report_metadata(file_name, body)
     if report is None:
         return []
-    report_heading, doc_type, fiscal_year = report
-    metadata = {"source": file_name, "company": company, "doc_type": doc_type, "fiscal_year": fiscal_year}
+    title, report_heading, metadata = report
     chunks = []
     section = ""
     blocks: list[str] = []
@@ -330,39 +387,15 @@ def retrieve(index: Any, question: str) -> list[Document]:
     companies = list(dict.fromkeys(company_key(name) for name in parsed["companies"]))
     year = parsed["fiscal_year"]
     doc_type = parsed["doc_type"]
-    query_terms = _metric_terms(question)
-    for company in companies:
-        query_terms.difference_update(_metric_terms(company))
-    scores = _bm25_scores(index, query_terms or set(_terms(question)))
-    numeric_question = bool(re.search(r"\b(?:how much|how many|more|higher|in usd|in percent)\b", question, re.I))
+    query_terms = _query_terms(question, companies)
 
-    if any(company not in index["by_company"] for company in companies):
-        return []
     pools = [_candidate_pool(index, company, doc_type, year) for company in companies]
-    if doc_type == "annual_report" and year is not None:
-        if any(not any(chunks[i].metadata["doc_type"] == doc_type
-                       and chunks[i].metadata["fiscal_year"] in {year, year + 1} for i in pool) for pool in pools):
-            return []
-        if numeric_question and query_terms and any(not _supports_annual_metric(index, pool, query_terms) for pool in pools):
-            return []
+    if _should_abstain(index, question, companies, doc_type, year, query_terms, pools):
+        return []
 
-    def rank(i: int) -> float:
-        chunk = chunks[i]
-        coverage = max((len(query_terms & line) for line in index["evidence_terms"][i]), default=0)
-        current_report = doc_type == "annual_report" and year == chunk.metadata["fiscal_year"]
-        exact_table = chunk.metadata.get("caption") and re.search(r"\d", chunk.page_content)
-        return scores[i] + 8 * coverage + 2 * current_report + 2 * bool(exact_table and numeric_question)
-
-    ranked_groups = [sorted(pool, key=rank, reverse=True) for pool in pools if pool]
-    if not ranked_groups:
-        ranked_groups = [sorted(range(len(chunks)), key=rank, reverse=True)]
-    ranked = []
-    for offset in range(MAX_RETRIEVED):
-        available = [group[offset] for group in ranked_groups if len(group) > offset]
-        ranked.extend(sorted(available, key=rank, reverse=True))
-        if len(ranked) >= MAX_RETRIEVED:
-            break
-    return [chunks[i] for i in ranked[:MAX_RETRIEVED]]
+    scores = _bm25_scores(index, query_terms or set(_terms(question)))
+    scores = _rank_scores(index, question, query_terms, doc_type, year, scores)
+    return _select_chunks(chunks, pools, scores)
 
 
 # =============================================================================

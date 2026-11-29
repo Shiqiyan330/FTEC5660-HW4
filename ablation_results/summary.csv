@@ -1,0 +1,14 @@
+version,change,parse_field_accuracy,valid_answerable,retrieval_hits,answerable,correct_answers,questions,kept_answerable,rejected_unanswerable,unanswerable,runner_seconds,generator_calls,generator_input_tokens,generator_output_tokens,estimated_cost_usd,auto_points,task_1.1,task_1.2,task_2.1,task_2.2,task_2.3,task_3,task_4
+B0,Recursive character splitting and whitespace-token BM25Okapi,0.0,46,17,46,29,60,46,0,14,4.8,60,119210,186,0.018,21.67,0.0,7.0,5.0,0.0,0.0,0.0,9.67
+V1,Linearize tables,0.0,46,13,46,27,60,46,0,14,5.6,60,116539,182,0.0176,29.0,8.0,7.0,5.0,0.0,0.0,0.0,9.0
+V2,Use section- and table-aware chunks,0.0,46,10,46,23,60,46,0,14,5.1,60,63711,178,0.0097,27.67,8.0,7.0,5.0,0.0,0.0,0.0,7.67
+V3,Parse questions and filter by company,1.0,46,29,46,42,60,46,0,14,5.2,60,67197,195,0.0102,48.89,8.0,7.0,5.0,10.0,4.89,0.0,14.0
+V4,Filter by document type,1.0,46,27,46,41,60,46,0,14,6.7,60,68110,198,0.0103,46.93,8.0,7.0,5.0,10.0,3.26,0.0,13.67
+V5,Route annual reports by fiscal year and prior-year columns,1.0,46,32,46,45,60,46,0,14,4.9,60,68272,255,0.0104,52.34,8.0,7.0,5.0,10.0,7.34,0.0,15.0
+V6,Allocate slots separately to comparison companies,1.0,46,32,46,45,60,46,0,14,5.8,60,68673,191,0.0104,52.34,8.0,7.0,5.0,10.0,7.34,0.0,15.0
+V7,Enable evidence-based abstention,1.0,46,32,46,46,60,46,14,14,5.2,46,52501,149,0.008,62.67,8.0,7.0,5.0,10.0,7.34,10.0,15.33
+V8,Normalize lexical tokens and focus queries on the metric,1.0,46,46,46,60,60,46,14,14,4.5,46,54676,163,0.0083,75.0,8.0,7.0,5.0,10.0,15.0,10.0,20.0
+V9,Use positive BM25 inverse document frequency,1.0,46,46,46,60,60,46,14,14,5.2,46,54676,164,0.0083,75.0,8.0,7.0,5.0,10.0,15.0,10.0,20.0
+V10,Boost metric terms that occur on the same line,1.0,46,46,46,59,60,46,14,14,5.2,46,55843,224,0.0085,74.67,8.0,7.0,5.0,10.0,15.0,10.0,19.67
+V11,Boost annual reports from the requested fiscal year,1.0,46,46,46,60,60,46,14,14,5.9,46,55835,163,0.0085,75.0,8.0,7.0,5.0,10.0,15.0,10.0,20.0
+V12,Boost numeric tables for quantitative questions,1.0,46,46,46,60,60,46,14,14,4.3,46,60974,166,0.0092,75.0,8.0,7.0,5.0,10.0,15.0,10.0,20.0
