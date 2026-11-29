@@ -33,6 +33,9 @@ load_dotenv()
 # Your code: add imports, constants and helper functions here.
 # =============================================================================
 
+import math
+from collections import Counter
+
 from bs4 import BeautifulSoup, Tag
 
 _REPORT_TITLES = (
@@ -40,6 +43,19 @@ _REPORT_TITLES = (
     ("earnings_call", r"\b(?:fiscal|full) year\s+((?:19|20)\d{2})\b.*?\b(?:earnings|conference)"),
     ("research_report", r"\bFY\s*((?:19|20)\d{2})\s+results review\b"),
 )
+
+
+def _terms(text: str) -> list[str]:
+    return re.findall(r"[a-z]+|\d+", text.casefold())
+
+
+def _bm25_scores(index: dict, terms: set[str]) -> list[float]:
+    scores = []
+    for counts, length_norm in zip(index["counts"], index["length_norms"]):
+        score = sum(index["idf"][term] * freq * 2.2 / (freq + length_norm)
+                    for term in terms if (freq := counts.get(term)))
+        scores.append(score)
+    return scores
 
 
 def _split_blocks(blocks: list[str], heading: str) -> list[str]:
@@ -230,8 +246,14 @@ def build_index(chunks: list[Document]) -> Any:
 
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
-    ### YOUR CODE HERE
-    return None
+    counts = [Counter(_terms(chunk.page_content)) for chunk in chunks]
+    lengths = [sum(count.values()) for count in counts]
+    avg_length = max(1.0, sum(lengths) / max(1, len(lengths)))
+    frequency = Counter(term for count in counts for term in count)
+    idf = {term: math.log1p((len(chunks) - df + 0.5) / (df + 0.5))
+           for term, df in frequency.items()}
+    length_norms = [1.2 * (0.25 + 0.75 * length / avg_length) for length in lengths]
+    return {"chunks": chunks, "counts": counts, "length_norms": length_norms, "idf": idf}
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -239,8 +261,10 @@ def retrieve(index: Any, question: str) -> list[Document]:
 
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
-    ### YOUR CODE HERE
-    return []
+    chunks = index["chunks"]
+    scores = _bm25_scores(index, set(_terms(question)))
+    ranked = sorted(range(len(chunks)), key=scores.__getitem__, reverse=True)
+    return [chunks[i] for i in ranked[:MAX_RETRIEVED]]
 
 
 # =============================================================================
