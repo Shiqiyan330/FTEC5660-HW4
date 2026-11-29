@@ -56,7 +56,7 @@ _COMPANY_PATTERNS = (
     re.compile(rf"\b(?:give|assigns? to|set for|forecast for|estimate for|project for)\s+(?P<name>{_COMPANY_NAME})"),
     re.compile(rf"\b(?:did|does|for|of|at|by|is|are)\s+(?P<name>{_COMPANY_NAME})"),
 )
-_QUERY_FILLER = set("a an about and are as at be by company compare did do does end for from had has have held higher hold how in is its large many more much of on or report reported set the to value was were what which who with year usd million millions percent december fy".split())
+_QUERY_FILLER = set("a an about and are as at be by company compare did do does earn end for from generate had has have held higher hold how in is its large many more much of on or report reported s set the to value was were what which who with year usd million millions percent december fy".split())
 _WORD_FORMS = {
     "audited": "auditor",
     "borrowings": "borrowing",
@@ -80,6 +80,12 @@ def _candidate_pool(index: dict, company: str, doc_type: str, year: int | None) 
         if matching_year:
             return matching_year
     return matching_type or pool
+
+
+def _supports_annual_metric(index: dict, pool: list[int], terms: set[str]) -> bool:
+    """Check whether a financial metric is described together in one line or table row."""
+    coverage = max((len(terms & line) for i in pool for line in index["evidence_terms"][i]), default=0)
+    return coverage >= math.ceil(len(terms) * 0.7)
 
 
 def _terms(text: str) -> list[str]:
@@ -328,17 +334,26 @@ def retrieve(index: Any, question: str) -> list[Document]:
     for company in companies:
         query_terms.difference_update(_metric_terms(company))
     scores = _bm25_scores(index, query_terms or set(_terms(question)))
+    numeric_question = bool(re.search(r"\b(?:how much|how many|more|higher|in usd|in percent)\b", question, re.I))
+
+    if any(company not in index["by_company"] for company in companies):
+        return []
+    pools = [_candidate_pool(index, company, doc_type, year) for company in companies]
+    if doc_type == "annual_report" and year is not None:
+        if any(not any(chunks[i].metadata["doc_type"] == doc_type
+                       and chunks[i].metadata["fiscal_year"] in {year, year + 1} for i in pool) for pool in pools):
+            return []
+        if numeric_question and query_terms and any(not _supports_annual_metric(index, pool, query_terms) for pool in pools):
+            return []
 
     def rank(i: int) -> float:
         chunk = chunks[i]
         coverage = max((len(query_terms & line) for line in index["evidence_terms"][i]), default=0)
         current_report = doc_type == "annual_report" and year == chunk.metadata["fiscal_year"]
         exact_table = chunk.metadata.get("caption") and re.search(r"\d", chunk.page_content)
-        numeric_question = re.search(r"\b(?:how much|how many|more|higher|in usd|in percent)\b", question, re.I)
         return scores[i] + 8 * coverage + 2 * current_report + 2 * bool(exact_table and numeric_question)
 
-    ranked_groups = [sorted(pool, key=rank, reverse=True) for company in companies
-                     if (pool := _candidate_pool(index, company, doc_type, year))]
+    ranked_groups = [sorted(pool, key=rank, reverse=True) for pool in pools if pool]
     if not ranked_groups:
         ranked_groups = [sorted(range(len(chunks)), key=rank, reverse=True)]
     ranked = []
