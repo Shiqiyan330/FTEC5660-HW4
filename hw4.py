@@ -56,6 +56,30 @@ _COMPANY_PATTERNS = (
     re.compile(rf"\b(?:give|assigns? to|set for|forecast for|estimate for|project for)\s+(?P<name>{_COMPANY_NAME})"),
     re.compile(rf"\b(?:did|does|for|of|at|by|is|are)\s+(?P<name>{_COMPANY_NAME})"),
 )
+_QUERY_FILLER = set("a an about and are as at be by company compare did do does end for from had has have held higher hold how in is its large many more much of on or report reported set the to value was were what which who with year usd million millions percent december fy".split())
+_WORD_FORMS = {
+    "audited": "auditor",
+    "borrowings": "borrowing",
+    "buyback": "repurchase",
+    "headcount": "employees",
+    "headquartered": "headquarters",
+}
+
+
+def _metric_terms(text: str) -> set[str]:
+    return {_WORD_FORMS.get(term, term) for term in _terms(text)
+            if term not in _QUERY_FILLER and not term.isdigit()}
+
+
+def _candidate_pool(index: dict, company: str, doc_type: str, year: int | None) -> list[int]:
+    pool = index["by_company"].get(company, [])
+    matching_type = [i for i in pool if index["chunks"][i].metadata["doc_type"] == doc_type]
+    if doc_type == "annual_report" and year is not None:
+        matching_year = [i for i in matching_type
+                         if index["chunks"][i].metadata["fiscal_year"] in {year, year + 1}]
+        if matching_year:
+            return matching_year
+    return matching_type or pool
 
 
 def _terms(text: str) -> list[str]:
@@ -280,7 +304,14 @@ def build_index(chunks: list[Document]) -> Any:
     idf = {term: math.log1p((len(chunks) - df + 0.5) / (df + 0.5))
            for term, df in frequency.items()}
     length_norms = [1.2 * (0.25 + 0.75 * length / avg_length) for length in lengths]
-    return {"chunks": chunks, "counts": counts, "length_norms": length_norms, "idf": idf}
+    by_company: dict[str, list[int]] = {}
+    evidence_terms = []
+    for i, chunk in enumerate(chunks):
+        by_company.setdefault(company_key(chunk.metadata["company"]), []).append(i)
+        context_terms = _metric_terms(chunk.metadata.get("caption", ""))
+        evidence_terms.append([_metric_terms(line) | context_terms for line in chunk.page_content.splitlines()])
+    return {"chunks": chunks, "counts": counts, "length_norms": length_norms, "idf": idf,
+            "by_company": by_company, "evidence_terms": evidence_terms}
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -289,8 +320,33 @@ def retrieve(index: Any, question: str) -> list[Document]:
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
     chunks = index["chunks"]
-    scores = _bm25_scores(index, set(_terms(question)))
-    ranked = sorted(range(len(chunks)), key=scores.__getitem__, reverse=True)
+    parsed = parse_query(question)
+    companies = list(dict.fromkeys(company_key(name) for name in parsed["companies"]))
+    year = parsed["fiscal_year"]
+    doc_type = parsed["doc_type"]
+    query_terms = _metric_terms(question)
+    for company in companies:
+        query_terms.difference_update(_metric_terms(company))
+    scores = _bm25_scores(index, query_terms or set(_terms(question)))
+
+    def rank(i: int) -> float:
+        chunk = chunks[i]
+        coverage = max((len(query_terms & line) for line in index["evidence_terms"][i]), default=0)
+        current_report = doc_type == "annual_report" and year == chunk.metadata["fiscal_year"]
+        exact_table = chunk.metadata.get("caption") and re.search(r"\d", chunk.page_content)
+        numeric_question = re.search(r"\b(?:how much|how many|more|higher|in usd|in percent)\b", question, re.I)
+        return scores[i] + 8 * coverage + 2 * current_report + 2 * bool(exact_table and numeric_question)
+
+    ranked_groups = [sorted(pool, key=rank, reverse=True) for company in companies
+                     if (pool := _candidate_pool(index, company, doc_type, year))]
+    if not ranked_groups:
+        ranked_groups = [sorted(range(len(chunks)), key=rank, reverse=True)]
+    ranked = []
+    for offset in range(MAX_RETRIEVED):
+        available = [group[offset] for group in ranked_groups if len(group) > offset]
+        ranked.extend(sorted(available, key=rank, reverse=True))
+        if len(ranked) >= MAX_RETRIEVED:
+            break
     return [chunks[i] for i in ranked[:MAX_RETRIEVED]]
 
 
